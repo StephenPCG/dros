@@ -60,6 +60,15 @@ def test_empty_inventory_is_valid(kind):
     assert inventory(runner_for(""), kind) == []
 
 
+def test_iproute2_state_with_lastused_is_owned():
+    text = STATE.replace(
+        "\\\tanti-replay context:",
+        "\\\tlastused 2026-11-25 10:13:09\\\tanti-replay context:",
+    )
+    items = inventory(runner_for(text), "state")
+    assert matching_state(items, TARGET)
+
+
 def test_multiple_oneline_states_preserve_record_boundaries():
     second = STATE.replace("192.0.2.2", "198.51.100.2").replace("0x00001001", "0x00002001")
     items = inventory(runner_for(STATE + second), "state")

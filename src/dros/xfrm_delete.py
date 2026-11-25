@@ -256,10 +256,10 @@ def _text_inventory(text: str, kind: str) -> list[dict[str, Any]]:
                 template.update(values)
                 if values.get("level", "required") != "required":
                     item["_unrecognized"] = True
-            elif kind == "state" and (
-                section.startswith("replay-window ") or section.startswith("anti-replay context: ")
+            elif kind == "state" and section.startswith(
+                ("replay-window ", "anti-replay context: ", "lastused ")
             ):
-                # Replay counters do not affect the deletion identity.
+                # Replay information and last-use timestamps do not affect ownership.
                 continue
             elif kind == "state" and section.startswith("aead "):
                 # No algorithm/key text is retained in the inventory or plan.
