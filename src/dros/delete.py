@@ -24,6 +24,7 @@ from dros.config_objects import ConfigObject, ConfigStore, InterfaceConfig, load
 from dros.executor import CommandRunner
 from dros.kind_aliases import resolve_kind_alias, resolve_kind_group
 from dros.plugins import create_default_registry
+from dros.plugins import wireguard_udp2raw as udp2raw
 from dros.plugins.base import UpdateContext
 from dros.plugins.config_resources import _cron_path
 from dros.plugins.network_interfaces import (
@@ -375,11 +376,17 @@ def build_delete_plan(
                 iface_files.append(path)
         if config.type == "wireguard":
             path = f"/etc/wireguard/{obj.name}.conf"
+            udp2raw_paths = udp2raw.installed_paths(executor, obj.name)
+            endpoints = udp2raw.installed_endpoints(executor, obj.name, config)
             file = _managed_file(
-                settings, path, expected=_render_wireguard_conf(context, obj, config)
+                settings, path, expected=_render_wireguard_conf(context, obj, config, endpoints)
             )
             if file:
                 files.append(file)
+            for path in udp2raw_paths:
+                file = _managed_file(settings, path)
+                if file:
+                    files.append(file)
             path = f"/etc/cron.d/dros-wgsd-client-{obj.name}"
             file = _managed_file(settings, path)
             if file:
@@ -463,6 +470,8 @@ def print_delete_plan(plan: DeletePlan, console: Console) -> None:
                 )
             else:
                 console.print("  interface already absent; skip kernel commands", markup=False)
+        if _udp2raw_units(resource):
+            console.print("  stop udp2raw units and remove the interface's FakeTCP rules", markup=False)
         if resource.xfrm:
             xfrm = resource.xfrm
             console.print(
@@ -543,6 +552,9 @@ def apply_delete_plan(
             inspect_xfrm(resource.xfrm, runner)
     for resource in plan.resources:
         try:
+            udp2raw_units = _udp2raw_units(resource)
+            if udp2raw_units and not plan.offline:
+                _run(runner, ["systemctl", "stop", *udp2raw_units])
             if resource.interface_type and not plan.offline:
                 # Recheck type/dependents just before touching each interface.
                 if _check_runtime(resource, _links(runner), {resource.name}):
@@ -574,10 +586,18 @@ def apply_delete_plan(
                             f"{xfrm.service}: could not verify stopped/disabled state"
                         )
                 uninstall_xfrm(xfrm, runner)
+            if udp2raw_units or any(
+                file.path == udp2raw.nft_path(resource.name) for file in resource.files
+            ):
+                executor = SystemExecutor(settings, verbose=0, runner=runner)
+                udp2raw.remove_rules(executor, resource.name, delete_file=False)
+                for unit in udp2raw_units:
+                    if unit.endswith(".service"):
+                        executor.delete_file(udp2raw.restart_marker(unit))
             for file in resource.files:
                 verify(file)
                 _target_path(settings, file.path).unlink()
-            if resource.xfrm and resource.xfrm.service_file and not plan.offline:
+            if (udp2raw_units or (resource.xfrm and resource.xfrm.service_file)) and not plan.offline:
                 _run(runner, ["systemctl", "daemon-reload"])
             if console:
                 console.print(f"uninstalled {resource.label}", markup=False)
@@ -587,6 +607,13 @@ def apply_delete_plan(
                 "completed, no rollback was attempted; source YAML is retained. "
                 f"Cause: {exc}"
             ) from exc
+
+
+def _udp2raw_units(resource: ResourceRemoval) -> list[str]:
+    return [
+        Path(file.path).name for file in resource.files
+        if file.path.startswith(f"{udp2raw.SYSTEMD_DIR}/dros-udp2raw-")
+    ]
 
 
 def _run(runner: CommandRunner, command: list[str]) -> None:

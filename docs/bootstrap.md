@@ -23,7 +23,11 @@ any selected object is invalid.
   DROS nftables snippet directory, dnsmasq, avahi, and core network packages.
 - `network.interfaces` owns `DevGroup` and `Interface` objects, ifupdown
   fragments, PPP hook dispatch, Tailscale service defaults, and runtime
-  interface properties.
+  interface properties. Bootstrap installs udp2raw at
+  `/usr/local/bin/udp2raw` if it is missing, using a checksum-pinned
+  [upstream release](https://github.com/wangyu-/udp2raw/releases/tag/20230206.0)
+  for x86-64, i686, and ARMv7. On other architectures, provide a compatible
+  binary at that path to enable udp2raw.
 - `network.xfrm` owns `XfrmTransport` objects and systemd units for
   `activation: system` transports.
 - `network.ipv6pd` owns `IPv6PD` objects, wide-dhcpv6 configuration, radvd

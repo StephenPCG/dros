@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 import yaml
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from dros.kind_aliases import resolve_kind_alias
 from dros.settings import DrosSettings
@@ -663,8 +663,25 @@ class WireGuardWgsdClientConfig(BaseModel):
     schedule: str = "* * * * *"
 
 
+class WireGuardUdp2rawServerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, hide_input_in_errors=True)
+
+    enabled: bool = True
+    listen_address: str = Field("0.0.0.0", alias="listenAddress")
+    listen_port: int | None = Field(None, alias="listenPort")
+    key: SecretStr | None = None
+
+
+class WireGuardUdp2rawClientConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, hide_input_in_errors=True)
+
+    enabled: bool = True
+    server_port: int | None = Field(None, alias="serverPort")
+    key: SecretStr | None = None
+
+
 class InterfaceConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, hide_input_in_errors=True)
 
     type: Literal[
         "eth",
@@ -686,6 +703,7 @@ class InterfaceConfig(BaseModel):
         validation_alias=AliasChoices("allow_hotplug", "allowHotplug"),
     )
     dhcp: bool = False
+    mtu: int | None = Field(None, strict=True, gt=0, le=2**31 - 1)
     address: str | None = None
     addresses: list[str] = Field(default_factory=list)
     gateway: str | None = None
@@ -777,6 +795,7 @@ class InterfaceConfig(BaseModel):
         validation_alias=AliasChoices("listen_port", "listenPort"),
     )
     peers: list[dict[str, Any]] = Field(default_factory=list)
+    udp2raw_server: WireGuardUdp2rawServerConfig | None = Field(None, alias="udp2rawServer")
     wgsd_client: WireGuardWgsdClientConfig | None = Field(
         None,
         validation_alias=AliasChoices("wgsd_client", "wgsdClient"),

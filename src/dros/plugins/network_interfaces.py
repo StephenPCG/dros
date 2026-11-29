@@ -3,7 +3,6 @@ from __future__ import annotations
 import ipaddress
 import shlex
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +15,10 @@ from dros.config_objects import (
     XfrmTransportConfig,
 )
 from dros.ip_lists import IpListStore, load_ip_lists
+from dros.plugins import wireguard_udp2raw as udp2raw
 from dros.plugins.base import BootstrapContext, DrosPlugin, UpdateContext
 from dros.settings import DrosSettings
+from dros.udp2raw_install import UDP2RAW_BINARY, install_udp2raw
 
 MANAGED_FILES = frozenset(
     {
@@ -30,6 +31,12 @@ MANAGED_FILES = frozenset(
         "/etc/dros/openvpn/*.ovpn",
         "/etc/dros/openvpn/*.up",
         "/etc/dros/nftables.d/30-interface-*.nft",
+        "/etc/dros/nftables.d/30-udp2raw-*.nft",
+        "/etc/dros/udp2raw/*.conf",
+        "/etc/systemd/system/dros-udp2raw-*.service",
+        "/etc/systemd/system/dros-udp2raw-*.target",
+        udp2raw.CLIENT_HELPER,
+        UDP2RAW_BINARY,
         "/etc/systemd/system/dros-tailscaled-*.service",
         "/etc/wireguard/*.conf",
         "/etc/cron.d/dros-wgsd-client-*",
@@ -45,6 +52,7 @@ NFT_FILTER_TABLE = "dros_filter"
 OPENVPN_DIR = "/etc/dros/openvpn"
 OPENVPN_HELPER = "/usr/lib/dros/openvpn-iface"
 WGSD_CLIENT_BINARY = "/usr/local/bin/wgsd-client"
+WG_MTU_PREFIX = "  pre-up ip link set dev $IFACE mtu "
 TAILSCALE_SOCKET_DIR = "tailscale"
 IFUPDOWN_TYPES = frozenset(
     {"eth", "bridge", "vlan", "loopback", "gre", "pppoe", "wireguard", "openvpn"}
@@ -65,17 +73,12 @@ INTERFACE_TYPE_ORDER = {
 }
 
 
-@dataclass(frozen=True)
-class AuxiliaryChanges:
-    changed: bool = False
-    wireguard_conf_changed: bool = False
-
-
 def create_plugin() -> DrosPlugin:
     return DrosPlugin(
         name="network.interfaces",
         depends_on=("network.core",),
         config_kinds=frozenset({"DevGroup", "Interface"}),
+        packages=frozenset({"python3"}),
         managed_files=MANAGED_FILES,
         bootstrap_hook=bootstrap,
         validation_hook=validate,
@@ -92,6 +95,8 @@ def bootstrap(context: BootstrapContext) -> None:
     ):
         context.executor.write_file(path, _ppp_global_hook(event), mode=0o755)
     context.executor.write_file(OPENVPN_HELPER, _render_openvpn_helper(), mode=0o755)
+    context.executor.install_missing_packages({"python3"})
+    install_udp2raw(context.executor)
 
 
 def validate(context: UpdateContext, objects: list[ConfigObject]) -> list[str]:
@@ -127,6 +132,11 @@ def update(context: UpdateContext, objects: list[ConfigObject]) -> None:
             continue
         config = context.configs.resolve_object(obj, InterfaceConfig)
         iface_type = _interface_type(config)
+        if iface_type == "wireguard":
+            _update_wireguard(context, obj, config, devgroups, file_order[obj.name])
+            continue
+        if context.executor.exists(udp2raw.nft_path(obj.name)):
+            udp2raw.prune_instances(context.executor, obj.name, [])
         if iface_type == "external":
             apply_runtime_interface_properties(context, obj.name, config, devgroups)
             continue
@@ -137,7 +147,7 @@ def update(context: UpdateContext, objects: list[ConfigObject]) -> None:
             update_docker_interface(context, obj.name, config, devgroups)
             continue
 
-        aux_changes = _write_auxiliary_files(context, obj, config, devgroups)
+        aux_changed = _write_auxiliary_files(context, obj, config, devgroups)
         nft_changed = _write_interface_nft(context, obj.name, config, devgroups)
         path = _interface_file_path(obj.name, file_order[obj.name])
         _migrate_interface_file(context, obj.name, path)
@@ -145,14 +155,66 @@ def update(context: UpdateContext, objects: list[ConfigObject]) -> None:
             path,
             _render_interface(context, obj.name, config, devgroups),
         )
-        if iface_type == "wireguard" and not iface_changed:
-            # Reconcile even when the file is unchanged: a previous command may
-            # have failed after writing it, or older addconf left removed peers.
-            _wireguard_reconcile(context, obj.name, config)
-        elif iface_changed or aux_changes.changed:
+        if iface_changed or aux_changed:
             _reload_ifupdown_interface(context, obj.name, config)
         if nft_changed and _firewall_has_been_applied(context):
             context.executor.run(["nft", "-f", NFTABLES_CONF], real_only=True)
+
+
+def _update_wireguard(
+    context: UpdateContext, obj: ConfigObject, config: InterfaceConfig,
+    devgroups: dict[str, int], order: int,
+) -> None:
+    name = obj.name
+    executor = context.executor
+    if udp2raw.has_udp2raw(config) and executor.is_real_root and not executor.exists(UDP2RAW_BINARY):
+        raise ValueError(f"Interface/{name}: {UDP2RAW_BINARY} is missing; run gw bootstrap first")
+    instances, endpoints = udp2raw.plan_instances(context, name, config)
+    restart = udp2raw.write_instances(executor, name, instances)
+    path = _interface_file_path(name, order)
+    _migrate_interface_file(context, name, path)
+    prior = executor.read_text(path)
+    desired = _render_interface(context, name, config, devgroups)
+    hot_update = prior is not None and _wireguard_without_transport_hooks(
+        prior, name
+    ) == _wireguard_without_transport_hooks(desired, name)
+    if hot_update:
+        udp2raw.start_instances(executor, name, instances, restart)
+        if prior != desired:
+            mtu = udp2raw.effective_mtu(config)
+            if mtu is None and WG_MTU_PREFIX in prior:
+                mtu = udp2raw.WIREGUARD_DEFAULT_MTU
+            if mtu is not None:
+                executor.run(
+                    ["sh", "-ec", 'if ip link show dev "$1" >/dev/null 2>&1; then '
+                     'ip link set dev "$1" mtu "$2"; fi', "dros-wireguard-mtu", name, str(mtu)],
+                    real_only=True,
+                )
+    executor.write_file(
+        f"/etc/wireguard/{_safe_name(name)}.conf",
+        _render_wireguard_conf(context, obj, config, endpoints),
+        mode=0o600,
+        show_diff=False,
+    )
+    _write_wgsd_cron(context, name, config)
+    nft_changed = _write_interface_nft(context, name, config, devgroups)
+    executor.write_file(path, desired)
+    if hot_update:
+        # Retry and verify kernel peer state even when generated files are unchanged.
+        _wireguard_reconcile(context, name, config)
+    else:
+        _reload_ifupdown_interface(context, name, config)
+        udp2raw.start_instances(executor, name, instances, restart)
+    udp2raw.prune_instances(executor, name, instances)
+    if nft_changed and _firewall_has_been_applied(context):
+        executor.run(["nft", "-f", NFTABLES_CONF], real_only=True)
+
+
+def _wireguard_without_transport_hooks(content: str, name: str) -> list[str]:
+    return [
+        line for line in content.splitlines()
+        if not line.startswith(WG_MTU_PREFIX) and udp2raw.target_unit(name) not in line
+    ]
 
 
 def handle_event(context: UpdateContext, event: str, iface: str | None = None) -> None:
@@ -205,6 +267,11 @@ def apply_runtime_interface_properties(
     config: InterfaceConfig,
     devgroups: dict[str, int],
 ) -> None:
+    if config.mtu is not None and _interface_type(config) != "pppoe":
+        context.executor.run(
+            ["ip", "link", "set", "dev", name, "mtu", str(config.mtu)],
+            real_only=True,
+        )
     if config.devgroup:
         context.executor.run(
             ["ip", "link", "set", "dev", name, "group", str(devgroups[config.devgroup])],
@@ -349,6 +416,7 @@ def _validate_interface(
         errors.append(f"Interface/{obj.name}: references undefined DevGroup/{config.devgroup}")
     iface_type = _interface_type(config)
     _validate_xfrm_reference(obj, config, iface_type, xfrm_activations, errors)
+    udp2raw.validate_udp2raw(obj, config, errors)
     if iface_type == "vlan":
         _validate_vlan(obj, config, interface_names, errors)
     elif iface_type == "docker":
@@ -652,9 +720,8 @@ def _write_auxiliary_files(
     obj: ConfigObject,
     config: InterfaceConfig,
     devgroups: dict[str, int],
-) -> AuxiliaryChanges:
+) -> bool:
     changed = False
-    wireguard_conf_changed = False
     name = obj.name
     iface_type = _interface_type(config)
     if iface_type == "pppoe":
@@ -663,14 +730,6 @@ def _write_auxiliary_files(
             _render_pppoe_peer(name, config),
             mode=0o600,
         )
-    elif iface_type == "wireguard":
-        wireguard_conf_changed = context.executor.write_file(
-            f"/etc/wireguard/{_safe_name(name)}.conf",
-            _render_wireguard_conf(context, obj, config),
-            mode=0o600,
-        )
-        changed = wireguard_conf_changed
-        changed = _write_wgsd_cron(context, name, config) or changed
     elif iface_type == "openvpn":
         changed = _write_openvpn_config(context, obj, config)
         if _openvpn_needs_up_script(config):
@@ -684,7 +743,7 @@ def _write_auxiliary_files(
             )
         else:
             changed = context.executor.delete_file(_openvpn_up_path(name)) or changed
-    return AuxiliaryChanges(changed=changed, wireguard_conf_changed=wireguard_conf_changed)
+    return changed
 
 
 def _write_interface_nft(
@@ -772,6 +831,8 @@ def _render_interface(
     elif config.allow_hotplug:
         lines.append(f"allow-hotplug {name}")
     lines.extend(_interface_body(context, name, config))
+    if config.mtu is not None and _interface_type(config) not in {"pppoe", "wireguard"}:
+        lines.append(f"  post-up ip link set dev $IFACE mtu {config.mtu}")
     if config.devgroup and _interface_type(config) not in {"pppoe", "openvpn"}:
         lines.append(f"  post-up ip link set dev {name} group {devgroups[config.devgroup]}")
     lines.append("")
@@ -945,6 +1006,8 @@ def _render_pppoe_peer(name: str, config: InterfaceConfig) -> str:
     if ipv6_options:
         lines.append(" ".join(ipv6_options))
     _append_ppp_bool(lines, config.use_peer_dns, "usepeerdns")
+    if config.mtu is not None:
+        lines.append(f"mtu {config.mtu}")
     lines.append("")
     return "\n".join(lines)
 
@@ -961,6 +1024,9 @@ def _ppp_option_value(value: object) -> str:
 def _render_wireguard_iface(name: str, config: InterfaceConfig) -> list[str]:
     lines = _address_family(name, config)
     lines.append("  pre-up ip link add dev $IFACE type wireguard")
+    mtu = udp2raw.effective_mtu(config)
+    if mtu is not None:
+        lines.append(f"{WG_MTU_PREFIX}{mtu}")
     if config.private_key_file and not config.private_key:
         lines.append(
             f"  pre-up wg set $IFACE private-key {shlex.quote(config.private_key_file)}"
@@ -971,6 +1037,10 @@ def _render_wireguard_iface(name: str, config: InterfaceConfig) -> list[str]:
             "  post-down ip link del dev $IFACE || true",
         ]
     )
+    if udp2raw.has_udp2raw(config):
+        target = udp2raw.target_unit(name)
+        lines.append(f"  post-up systemctl start --no-block {target}")
+        lines.append(f"  pre-down systemctl stop {target}")
     if config.xfrm_transport:
         selector = shlex.quote(config.xfrm_transport)
         lines.append(f"  post-up gw hook xfrm-start {selector} --verbose 0")
@@ -1099,6 +1169,7 @@ def _render_wireguard_conf(
     context: UpdateContext,
     obj: ConfigObject,
     config: InterfaceConfig,
+    udp2raw_endpoints: dict[str, int] | None = None,
 ) -> str:
     ip_lists = load_ip_lists(context.settings)
     lines = ["# Generated by DROS. Manual changes will be overwritten.", "[Interface]"]
@@ -1108,7 +1179,8 @@ def _render_wireguard_conf(
         lines.append(f"ListenPort = {config.listen_port}")
     for peer in config.peers:
         lines.extend(["", "[Peer]"])
-        lines.append(f"PublicKey = {_peer_value(peer, 'publicKey', 'public_key')}")
+        public_key = _peer_value(peer, "publicKey", "public_key")
+        lines.append(f"PublicKey = {public_key}")
         allowed_ips = _peer_value(peer, "allowedIPs", "allowed_ips")
         if allowed_ips:
             expanded, warnings = _expand_wireguard_allowed_ips(allowed_ips, ip_lists)
@@ -1117,6 +1189,8 @@ def _render_wireguard_conf(
             if expanded:
                 lines.append(f"AllowedIPs = {', '.join(expanded)}")
         endpoint = _peer_value(peer, "endpoint")
+        if udp2raw_endpoints and public_key in udp2raw_endpoints:
+            endpoint = f"127.0.0.1:{udp2raw_endpoints[public_key]}"
         if endpoint:
             lines.append(f"Endpoint = {endpoint}")
         keepalive = _peer_value(peer, "persistentKeepalive", "persistent_keepalive")

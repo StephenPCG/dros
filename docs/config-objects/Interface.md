@@ -197,6 +197,32 @@ spec:
   devGroup: vpn
 ```
 
+### WireGuard 与 udp2raw
+
+服务端可以同时接收原生 WireGuard UDP 和 FakeTCP。以下示例仅展示相关字段。
+
+```yaml
+# 服务端
+spec:
+  type: wireguard
+  listenPort: 51820
+  udp2rawServer:
+    listenPort: 4096
+    key: "<共享密钥>"
+---
+# 客户端
+spec:
+  type: wireguard
+  peers:
+    - publicKey: "<hub-public-key>"
+      endpoint: hub.example.net:51820
+      udp2rawClient:
+        serverPort: 4096
+        key: "<共享密钥>"
+    - publicKey: "<office-public-key>"
+      endpoint: office.example.net:51820
+```
+
 ### OpenVPN
 
 ```yaml
@@ -261,6 +287,13 @@ spec:
 ```
 
 ## 字段
+
+### `spec.mtu`
+
+适用于所有接口类型。原生 Linux 设备在创建后应用该值，PPPoE 通过 pppd 的
+`mtu` 选项应用。省略时使用接口默认值。WireGuard 启用了任一 udp2raw server 或
+client 时，省略该字段会使用 `1280`。显式设置会覆盖该默认值。MTU 作用于整个接口，
+同一接口上的 UDP 直连 peer 也会使用此值作为本机发包的 MTU。
 
 ### `apiVersion`
 
@@ -562,6 +595,7 @@ wg set $IFACE private-key <privateKeyFile>
 - `allowedIPs`：可选，CIDR 或 IP list 引用列表，写入 `AllowedIPs`
 - `endpoint`：可选，写入 `Endpoint`
 - `persistentKeepalive`：可选，写入 `PersistentKeepalive`
+- `udp2rawClient`：可选，启用后将此 peer 的运行 `Endpoint` 指向本机代理
 
 默认值：`[]`。
 
@@ -574,6 +608,26 @@ wg set $IFACE private-key <privateKeyFile>
 完整 mesh 清单可以包含接口自身公钥，该条目由 WireGuard 忽略，DROS 使用应用后的
 接口公钥将其排除出运行 peer 核验。接口配置片段或其他需要重启的辅助文件变化时
 仍然走 ifdown/ifup。失败信息会标明接口和步骤，避免显示可能含私钥的原始命令输出。
+
+### `spec.udp2rawServer` 与 `spec.peers[].udp2rawClient`
+
+仅 `type: wireguard` 使用。省略块即关闭，写了块且省略 `enabled` 即启用。
+`enabled: false` 可以保留其余配置。下次更新会停止相应服务并清理相关文件和规则。
+
+- Server 启用时需要显式设置 WireGuard `spec.listenPort`，以及块内的
+  `listenPort` 和 `key`。`listenAddress` 默认 `0.0.0.0`。DROS 生成
+  FakeTCP 入口所需的 nftables 规则，并将解封后的 UDP 交给本机 WireGuard 监听端口。
+- Client 启用时需要 `serverPort`、`key` 和 peer 的 `endpoint`。
+  udp2raw 使用 `endpoint` 的主机名或 IPv4 地址加 `serverPort`。
+  DROS 为每个 client 分配一个本机 UDP 端口。同一接口启用 client 时，
+  `wgsdClient` 需要关闭，避免它改写运行 endpoint。
+- `key` 是两端一致的一行共享密钥，例如用 `openssl rand -hex 32` 生成。
+  DROS 写入仅 root 可读的本机配置，源 YAML 也含此密钥。
+- 外层使用 IPv4 FakeTCP。远端公网地址的路由由现有系统路由配置决定。
+
+每个接口最多运行一个 udp2raw server，每个启用的 peer 运行一个 client。WireGuard
+接口的 up/down hooks 启停这些 systemd 实例。结束最后一个实例后，未显式配置
+`spec.mtu` 的 WireGuard 接口恢复默认 MTU。
 
 ### `spec.wgsdClient`
 
