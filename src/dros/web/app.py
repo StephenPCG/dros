@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, status
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -59,12 +60,63 @@ class SPAStaticFiles(StaticFiles):
             raise
 
 
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_ip(raw: str | None) -> IPAddress | None:
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    # Strip IPv6 link-local zone suffix (e.g. fe80::1%eth0) if present.
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+
+def _extract_client_ip(request: Request, trusted_proxies: list[IPNetwork]) -> IPAddress | None:
+    peer_ip = _parse_ip(request.client.host if request.client else None)
+    if peer_ip is None:
+        return None
+    if not any(peer_ip in net for net in trusted_proxies):
+        return peer_ip
+
+    xff = request.headers.get("x-forwarded-for")
+    if xff is not None:
+        hops: list[IPAddress] = []
+        for part in xff.split(","):
+            addr = _parse_ip(part)
+            if addr is None:
+                return None
+            hops.append(addr)
+        if not hops:
+            return None
+        for addr in reversed(hops):
+            if not any(addr in net for net in trusted_proxies):
+                return addr
+        return hops[0]
+
+    x_real_ip = request.headers.get("x-real-ip")
+    if x_real_ip is not None:
+        return _parse_ip(x_real_ip)
+
+    return peer_ip
+
+
 def create_app(settings: DrosSettings | None = None) -> FastAPI:
     if settings is None:
         settings = DrosSettings()
 
     api = FastAPI(title="DROS Web API", version="0.1.0")
     auth_store = WebAuthStore(resolve_auth_db_path(settings))
+    readonly_monitor = settings.web.readonly_monitor
+    allow_networks = readonly_monitor.allow_networks()
+    trusted_proxy_networks = readonly_monitor.trusted_proxy_networks()
 
     def require_auth(
         session_token: Annotated[str | None, Cookie(alias=COOKIE_NAME)] = None,
@@ -76,6 +128,22 @@ def create_app(settings: DrosSettings | None = None) -> FastAPI:
                 detail="authentication required",
             )
         return username
+
+    def require_monitor_read_auth(
+        request: Request,
+        session_token: Annotated[str | None, Cookie(alias=COOKIE_NAME)] = None,
+    ) -> str:
+        username = auth_store.username_for_session(session_token)
+        if username is not None:
+            return username
+        if readonly_monitor.enabled and allow_networks:
+            client_ip = _extract_client_ip(request, trusted_proxy_networks)
+            if client_ip is not None and any(client_ip in net for net in allow_networks):
+                return "readonly-monitor"
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="authentication required",
+        )
 
     @api.get("/api/health")
     def health() -> dict[str, str]:
@@ -135,19 +203,19 @@ def create_app(settings: DrosSettings | None = None) -> FastAPI:
         }
 
     @api.get("/api/monitor/summary")
-    def monitor_summary(_username: str = Depends(require_auth)) -> dict[str, object]:
+    def monitor_summary(_username: str = Depends(require_monitor_read_auth)) -> dict[str, object]:
         return collect_monitor_summary(settings)
 
     @api.get("/api/monitor/devices")
-    def monitor_devices(_username: str = Depends(require_auth)) -> dict[str, object]:
+    def monitor_devices(_username: str = Depends(require_monitor_read_auth)) -> dict[str, object]:
         return collect_network_devices(settings)
 
     @api.get("/api/monitor/openvpn-clients")
-    def monitor_openvpn_clients(_username: str = Depends(require_auth)) -> dict[str, object]:
+    def monitor_openvpn_clients(_username: str = Depends(require_monitor_read_auth)) -> dict[str, object]:
         return collect_openvpn_clients(settings)
 
     @api.get("/api/monitor/dashboards")
-    def monitor_dashboards(_username: str = Depends(require_auth)) -> dict[str, object]:
+    def monitor_dashboards(_username: str = Depends(require_monitor_read_auth)) -> dict[str, object]:
         return load_dashboard_state(settings).model_dump(mode="json", by_alias=True)
 
     @api.put("/api/monitor/dashboards")
@@ -158,14 +226,14 @@ def create_app(settings: DrosSettings | None = None) -> FastAPI:
         return save_dashboard_state(settings, payload).model_dump(mode="json", by_alias=True)
 
     @api.get("/api/monitor/rrd/targets")
-    def monitor_rrd_targets(_username: str = Depends(require_auth)) -> dict[str, object]:
+    def monitor_rrd_targets(_username: str = Depends(require_monitor_read_auth)) -> dict[str, object]:
         return collect_rrd_targets(settings)
 
     @api.get("/api/monitor/rrd/bandwidth")
     def monitor_rrd_bandwidth(
         target: str,
         timespan: str = "1h",
-        _username: str = Depends(require_auth),
+        _username: str = Depends(require_monitor_read_auth),
     ) -> dict[str, object]:
         try:
             return collect_bandwidth_series(settings, target=target, timespan=timespan)
@@ -176,7 +244,7 @@ def create_app(settings: DrosSettings | None = None) -> FastAPI:
     def monitor_rrd_ping(
         target: str,
         timespan: str = "1h",
-        _username: str = Depends(require_auth),
+        _username: str = Depends(require_monitor_read_auth),
     ) -> dict[str, object]:
         try:
             return collect_ping_series(settings, target=target, timespan=timespan)
@@ -188,7 +256,7 @@ def create_app(settings: DrosSettings | None = None) -> FastAPI:
         kind: str,
         target: str,
         timespan: str = "1h",
-        _username: str = Depends(require_auth),
+        _username: str = Depends(require_monitor_read_auth),
     ) -> dict[str, object]:
         try:
             return collect_metric_series(settings, kind=kind, target=target, timespan=timespan)

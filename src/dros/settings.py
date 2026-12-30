@@ -1,11 +1,46 @@
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 DEFAULT_SETTINGS_PATH = Path("/etc/dros/settings.yaml")
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _validate_cidrs(values: list[str]) -> list[str]:
+    normalized: list[str] = []
+    for raw in values:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"CIDR entry must be a non-empty string: {raw!r}")
+        net = ipaddress.ip_network(raw.strip(), strict=False)
+        normalized.append(str(net))
+    return normalized
+
+
+class ReadonlyMonitorSettings(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    enabled: bool = False
+    allow_cidrs: list[str] = Field(default_factory=list, alias="allowCidrs")
+    trusted_proxy_cidrs: list[str] = Field(
+        default_factory=lambda: ["127.0.0.1/32", "::1/128"],
+        alias="trustedProxyCidrs",
+    )
+
+    @field_validator("allow_cidrs", "trusted_proxy_cidrs")
+    @classmethod
+    def _validate_networks(cls, value: list[str]) -> list[str]:
+        return _validate_cidrs(value)
+
+    def allow_networks(self) -> list[IPNetwork]:
+        return [ipaddress.ip_network(item, strict=False) for item in self.allow_cidrs]
+
+    def trusted_proxy_networks(self) -> list[IPNetwork]:
+        return [ipaddress.ip_network(item, strict=False) for item in self.trusted_proxy_cidrs]
 
 
 class DrosPaths(BaseModel):
@@ -36,6 +71,10 @@ class WebSettings(BaseModel):
     port: int = 8765
     static_dir: Path | None = Field(None, alias="staticDir")
     auth_db: Path | None = Field(None, alias="authDb")
+    readonly_monitor: ReadonlyMonitorSettings = Field(
+        default_factory=ReadonlyMonitorSettings,
+        alias="readonlyMonitor",
+    )
 
 
 class DrosSettings(BaseModel):

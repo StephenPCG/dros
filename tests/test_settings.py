@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from dros.settings import load_settings
 
 
@@ -36,3 +39,41 @@ web:
     settings = load_settings(settings_file)
 
     assert settings.web.auth_db == auth_db
+
+
+def test_load_settings_reads_readonly_monitor_cidrs(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.yaml"
+    settings_file.write_text(
+        """
+web:
+  readonlyMonitor:
+    enabled: true
+    allowCidrs:
+      - 192.0.2.0/24
+      - 2001:db8::/32
+    trustedProxyCidrs:
+      - 127.0.0.1/32
+""".strip()
+    )
+
+    settings = load_settings(settings_file)
+
+    assert settings.web.readonly_monitor.enabled is True
+    assert settings.web.readonly_monitor.allow_cidrs == ["192.0.2.0/24", "2001:db8::/32"]
+    assert settings.web.readonly_monitor.trusted_proxy_cidrs == ["127.0.0.1/32"]
+
+
+def test_load_settings_rejects_invalid_readonly_monitor_cidr(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.yaml"
+    settings_file.write_text(
+        """
+web:
+  readonlyMonitor:
+    enabled: true
+    allowCidrs:
+      - not-a-cidr
+""".strip()
+    )
+
+    with pytest.raises(ValidationError):
+        load_settings(settings_file)

@@ -80,3 +80,105 @@ def test_login_rejects_wrong_password(tmp_path: Path) -> None:
 
     assert response.status_code == 401
     assert client.get("/api/auth/me").json() == {"authenticated": False}
+
+
+def test_readonly_monitor_disabled_by_default(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    client = TestClient(create_app(settings))
+
+    assert client.get("/api/monitor/summary").status_code == 401
+    assert client.get("/api/monitor/rrd/targets").status_code == 401
+
+
+def test_readonly_monitor_empty_allow_cidrs_stays_locked(tmp_path: Path) -> None:
+    settings = DrosSettings(
+        web=WebSettings(
+            authDb=tmp_path / "web-auth.sqlite3",
+            readonlyMonitor={"enabled": True, "allowCidrs": []},
+        )
+    )
+    client = TestClient(create_app(settings), client=("192.0.2.10", 50000))
+
+    assert client.get("/api/monitor/summary").status_code == 401
+    assert client.get("/api/monitor/rrd/targets").status_code == 401
+
+
+def test_readonly_monitor_allows_only_configured_cidrs_on_read_routes(tmp_path: Path) -> None:
+    settings = DrosSettings(
+        web=WebSettings(
+            authDb=tmp_path / "web-auth.sqlite3",
+            readonlyMonitor={
+                "enabled": True,
+                "allowCidrs": ["192.0.2.0/24"],
+                "trustedProxyCidrs": ["127.0.0.1/32"],
+            },
+        )
+    )
+    proxy_client = TestClient(create_app(settings), client=("127.0.0.1", 50000))
+
+    assert (
+        proxy_client.get("/api/monitor/rrd/targets", headers={"X-Real-IP": "192.0.2.10"}).status_code
+        == 200
+    )
+    assert (
+        proxy_client.get(
+            "/api/monitor/summary",
+            headers={"X-Forwarded-For": "198.51.100.5, 192.0.2.10"},
+        ).status_code
+        == 200
+    )
+
+    # Disallowed client IP or spoofed leftmost XFF hop must be rejected.
+    assert (
+        proxy_client.get("/api/monitor/summary", headers={"X-Real-IP": "198.51.100.9"}).status_code
+        == 401
+    )
+    assert (
+        proxy_client.get(
+            "/api/monitor/summary",
+            headers={"X-Forwarded-For": "192.0.2.10, 198.51.100.9"},
+        ).status_code
+        == 401
+    )
+
+    # Write and sensitive endpoints still require full login.
+    assert (
+        proxy_client.put(
+            "/api/monitor/dashboards",
+            headers={"X-Real-IP": "192.0.2.10"},
+            json={"version": 1, "dashboards": []},
+        ).status_code
+        == 401
+    )
+    assert (
+        proxy_client.get("/api/openvpn/instances", headers={"X-Real-IP": "192.0.2.10"}).status_code
+        == 401
+    )
+    assert (
+        proxy_client.get("/api/logs/invocations", headers={"X-Real-IP": "192.0.2.10"}).status_code
+        == 401
+    )
+
+
+def test_readonly_monitor_ignores_proxy_headers_from_untrusted_peer(tmp_path: Path) -> None:
+    settings = DrosSettings(
+        web=WebSettings(
+            authDb=tmp_path / "web-auth.sqlite3",
+            readonlyMonitor={
+                "enabled": True,
+                "allowCidrs": ["192.0.2.0/24"],
+                "trustedProxyCidrs": [],
+            },
+        )
+    )
+    direct_client = TestClient(create_app(settings), client=("198.51.100.9", 50000))
+
+    assert (
+        direct_client.get(
+            "/api/monitor/summary",
+            headers={"X-Real-IP": "192.0.2.10", "X-Forwarded-For": "192.0.2.10"},
+        ).status_code
+        == 401
+    )
+    allowed_direct = TestClient(create_app(settings), client=("192.0.2.20", 50000))
+    assert allowed_direct.get("/api/monitor/rrd/targets").status_code == 200
