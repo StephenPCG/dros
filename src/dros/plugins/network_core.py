@@ -138,6 +138,8 @@ def _sysctl_file(network: SystemNetworkConfig) -> str:
         [
             "net.ipv4.ip_forward = 1",
             "net.ipv6.conf.all.forwarding = 1",
+            "net.ipv4.conf.all.rp_filter = 2",
+            "net.ipv4.conf.default.rp_filter = 2",
             f"net.netfilter.nf_conntrack_max = {network.nf_conntrack_max}",
             "net.core.default_qdisc = fq",
             "net.ipv4.tcp_congestion_control = bbr",

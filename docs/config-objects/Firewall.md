@@ -107,6 +107,7 @@ allowEstablished: true
 clampMss: true
 allowEssentialIcmp: true
 allowIcmpv6: null
+symmetricReturn: false
 ```
 
 字段：
@@ -118,6 +119,7 @@ allowIcmpv6: null
 - `allowEstablished`：是否允许 established/related，并 drop invalid
 - `clampMss`：是否在 forward mangle hook 中设置 TCP MSS clamp
 - `clampMssSize`：可选，固定 MSS 值（如 `1300`）；省略时使用 `rt mtu` 按路径 MTU 计算
+- `symmetricReturn`：可选，默认 `false`。设为 `true` 后，DROS 自动为配置中所有单出口 `Gateway` 设备分配 conntrack 标记（保留掩码 `0x0000ff00`）、独立回程路由表（`1001+`）与策略规则（优先级 `2800..2899`，`2800` 为 `lookup main suppress_prefixlength 1`），使从任意上联接口进入的连接在回包阶段默认原路返回，无需为每个接口单独配置策略路由。
 
 MSS clamp 规则带命名计数器 `dros_forward_mss_clamp`，可在网关上检查命中次数：
 

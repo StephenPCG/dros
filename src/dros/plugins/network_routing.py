@@ -17,6 +17,14 @@ from dros.config_objects import (
 )
 from dros.ip_lists import IpListStore, load_ip_lists, looks_like_ip_list
 from dros.plugins.base import BootstrapContext, DrosPlugin, UpdateContext
+from dros.symmetric_return import (
+    SYMMETRIC_RETURN_MASK,
+    SYMMETRIC_RETURN_PRIORITY_END,
+    SYMMETRIC_RETURN_PRIORITY_START,
+    collect_symmetric_return_entries,
+    is_symmetric_return_enabled,
+    validate_symmetric_return,
+)
 
 ROUTE_KINDS = frozenset({"FwMark", "Gateway", "RouteTable", "RouteRuleSet"})
 UPDATE_ROUTE_SCRIPT = "tmp/update-route.sh"
@@ -88,6 +96,7 @@ def validate(context: UpdateContext, objects: list[ConfigObject]) -> list[str]:
             config = _validate_model(context, obj, RouteRuleSetConfig, errors)
             if config is not None:
                 _validate_route_rule_set(obj, config, route_tables, fwmarks, context, errors)
+    validate_symmetric_return(context, errors)
     return errors
 
 
@@ -103,6 +112,9 @@ def update(context: UpdateContext, objects: list[ConfigObject]) -> None:
 
     _apply_route_tables(context, selected_tables)
 
+    if is_symmetric_return_enabled(context):
+        _apply_symmetric_return_rules(context)
+
     for obj in sorted(selected_rule_sets, key=lambda item: item.name):
         config = context.configs.resolve_object(obj, RouteRuleSetConfig)
         _apply_route_rule_set(context, obj, config)
@@ -111,6 +123,8 @@ def update(context: UpdateContext, objects: list[ConfigObject]) -> None:
 def handle_event(context: UpdateContext, _event: str, _iface: str | None = None) -> None:
     _write_rt_tables(context)
     _apply_route_tables(context, _route_table_objects(context))
+    if is_symmetric_return_enabled(context):
+        _apply_symmetric_return_rules(context)
     for obj in sorted(_route_rule_set_objects(context), key=lambda item: item.name):
         config = context.configs.resolve_object(obj, RouteRuleSetConfig)
         _apply_route_rule_set(context, obj, config)
@@ -122,6 +136,9 @@ def _write_rt_tables(context: UpdateContext) -> None:
         config = context.configs.resolve_object(obj, RouteTableConfig)
         if _is_decimal_table_id(config.table):
             lines.append(f"{config.table} {obj.name}")
+    if is_symmetric_return_enabled(context):
+        for entry in collect_symmetric_return_entries(context):
+            lines.append(f"{entry.table} {entry.table_name}")
     lines.append("")
     context.executor.write_file("/etc/iproute2/rt_tables.d/dros.conf", "\n".join(lines))
 
@@ -131,7 +148,10 @@ def _apply_route_tables(
     objects: list[ConfigObject],
 ) -> None:
     selected = sorted(objects, key=lambda item: item.name)
-    if not selected:
+    symmetric_entries = (
+        collect_symmetric_return_entries(context) if is_symmetric_return_enabled(context) else []
+    )
+    if not selected and not symmetric_entries:
         return
 
     ip_lists = load_ip_lists(context.settings)
@@ -157,6 +177,21 @@ def _apply_route_tables(
             ):
                 batch_lines.append(_batch_line(parts))
         tables.append((ip_flag, table, batch_lines))
+
+    for entry in symmetric_entries:
+        batch_lines = []
+        if gateway_is_available((entry.dev,), runtime_states):
+            gw_parts, metric = _gateway_parts(entry.gateway)
+            parts = ["route", "replace", "default", *gw_parts]
+            if metric is not None:
+                parts.extend(["metric", str(metric)])
+            parts.extend(["table", str(entry.table)])
+            batch_lines.append(_batch_line(parts))
+        else:
+            unavailable_gateways.setdefault(entry.gateway_name, []).append(
+                f"symmetricReturn/{entry.dev}"
+            )
+        tables.append(("-4", str(entry.table), batch_lines))
 
     _warn_unavailable_gateways(context, unavailable_gateways)
     script_path = context.settings.paths.run / UPDATE_ROUTE_SCRIPT
@@ -206,6 +241,60 @@ def _route_batch_parts(
         parts.extend(["table", table])
         rendered.append(parts)
     return rendered
+
+
+def _apply_symmetric_return_rules(context: UpdateContext) -> None:
+    entries = collect_symmetric_return_entries(context)
+    context.executor.run(
+        [
+            "sh",
+            "-c",
+            _flush_rules_script(),
+            "sh",
+            "-4",
+            str(SYMMETRIC_RETURN_PRIORITY_START),
+            str(SYMMETRIC_RETURN_PRIORITY_END),
+        ],
+        check=False,
+        real_only=True,
+        quiet=True,
+    )
+    if not entries:
+        return
+    context.executor.run(
+        [
+            "ip",
+            "-4",
+            "rule",
+            "add",
+            "priority",
+            str(SYMMETRIC_RETURN_PRIORITY_START),
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            "1",
+        ],
+        real_only=True,
+        quiet=True,
+    )
+    mask_hex = f"0x{SYMMETRIC_RETURN_MASK:08x}"
+    for entry in entries:
+        context.executor.run(
+            [
+                "ip",
+                "-4",
+                "rule",
+                "add",
+                "priority",
+                str(entry.rule_priority),
+                "fwmark",
+                f"{entry.mark_hex}/{mask_hex}",
+                "lookup",
+                str(entry.table),
+            ],
+            real_only=True,
+            quiet=True,
+        )
 
 
 def _apply_route_rule_set(

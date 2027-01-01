@@ -1129,3 +1129,158 @@ def test_redirect_rejects_incompatible_fields(tmp_path, extra, error):
     with pytest.raises(UpdateValidationError) as exc:
         run_update(settings, target="firewall", console=_console(StringIO()))
     assert error in "\n".join(exc.value.errors)
+
+
+def test_symmetric_return_generates_conntrack_marks_tables_and_rules(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.paths.configs.mkdir(parents=True)
+    (settings.paths.configs / "all.yaml").write_text(
+        """
+apiVersion: dros/v1alpha1
+kind: FwMark
+metadata:
+  name: maybe-gfw
+spec:
+  mark: 0x01000000
+  mask: 0xff000000
+---
+apiVersion: dros/v1alpha1
+kind: Gateway
+metadata:
+  name: china
+spec:
+  dev: pppoe-telecom
+---
+apiVersion: dros/v1alpha1
+kind: Gateway
+metadata:
+  name: wg-nmla1
+spec:
+  dev: wg-nmla1
+---
+apiVersion: dros/v1alpha1
+kind: Gateway
+metadata:
+  name: gfw
+spec:
+  dev: wg-nmla1
+---
+apiVersion: dros/v1alpha1
+kind: RouteTable
+metadata:
+  name: telecom
+spec:
+  family: ipv4
+  table: 202
+  routes:
+    - to: default
+      gateway: china
+---
+apiVersion: dros/v1alpha1
+kind: RouteRuleSet
+metadata:
+  name: ipv4
+spec:
+  family: ipv4
+  managedPriority:
+    start: 3000
+    end: 3099
+  rules:
+    - priority: 3000
+      lookup: main
+      suppressPrefixlength: 1
+    - priority: 3001
+      lookup: telecom
+---
+apiVersion: dros/v1alpha1
+kind: Firewall
+metadata:
+  name: main
+spec:
+  defaults:
+    symmetricReturn: true
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    result = run_update(settings, target=None, console=_console(StringIO()))
+
+    nft = (settings.sys_root / "etc/dros/nftables.d/10-firewall.nft").read_text(encoding="utf-8")
+    assert (
+        'add rule inet dros_route mark_prerouting ct state new iifname "pppoe-telecom" '
+        "ct mark set ct mark & 0xffff00ff | 0x00000100"
+    ) in nft
+    assert (
+        'add rule inet dros_route mark_prerouting ct state new iifname "wg-nmla1" '
+        "ct mark set ct mark & 0xffff00ff | 0x00000200"
+    ) in nft
+    assert (
+        "add rule inet dros_route mark_prerouting ct direction reply "
+        "ct mark & 0x0000ff00 == 0x00000200 "
+        "meta mark set meta mark & 0xffff00ff | 0x00000200"
+    ) in nft
+    assert (
+        "add rule inet dros_route mark_output ct direction reply "
+        "ct mark & 0x0000ff00 == 0x00000200 "
+        "meta mark set meta mark & 0xffff00ff | 0x00000200"
+    ) in nft
+
+    rt_tables = (settings.sys_root / "etc/iproute2/rt_tables.d/dros.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "1001 dros-ret-pppoe-telecom" in rt_tables
+    assert "1002 dros-ret-wg-nmla1" in rt_tables
+
+    script = _update_route_script(settings)
+    assert "route replace default dev pppoe-telecom table 1001" in script
+    assert "route replace default dev wg-nmla1 table 1002" in script
+
+    commands = _commands(result)
+    assert ["ip", "-4", "rule", "add", "priority", "2800", "lookup", "main", "suppress_prefixlength", "1"] in commands
+    assert ["ip", "-4", "rule", "add", "priority", "2801", "fwmark", "0x00000100/0x0000ff00", "lookup", "1001"] in commands
+    assert ["ip", "-4", "rule", "add", "priority", "2802", "fwmark", "0x00000200/0x0000ff00", "lookup", "1002"] in commands
+
+
+def test_symmetric_return_rejects_overlapping_fwmark_and_priority(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.paths.configs.mkdir(parents=True)
+    (settings.paths.configs / "all.yaml").write_text(
+        """
+kind: FwMark
+metadata:
+  name: clash
+spec:
+  mark: 0x00000100
+  mask: 0x0000ff00
+---
+kind: Gateway
+metadata:
+  name: wan
+spec:
+  dev: eth0
+---
+kind: RouteRuleSet
+metadata:
+  name: ipv4
+spec:
+  family: ipv4
+  managedPriority:
+    start: 2850
+    end: 3099
+  rules: []
+---
+kind: Firewall
+metadata:
+  name: main
+spec:
+  defaults:
+    symmetricReturn: true
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(UpdateValidationError) as exc:
+        run_update(settings, target=None, console=_console(StringIO()))
+    msg = "\n".join(exc.value.errors)
+    assert "overlaps reserved symmetricReturn mask" in msg
+    assert "overlaps reserved symmetricReturn priority range" in msg
